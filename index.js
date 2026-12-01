@@ -153,6 +153,44 @@ function workspaceOf(registry, sessionId) {
   }
 }
 
+/**
+ * 还活着的会话不能马上删：日志文件被 Agent 的写句柄打开着，
+ * Windows 上重命名这个目录会直接 EPERM。先归档隐藏，记进队列，
+ * 等宿主重启（Agent 全部释放）后再真正删除。
+ */
+function pendingPath() {
+  return path.join(dshHome(), 'session-manager', 'pending-delete.json');
+}
+
+function readPending() {
+  try {
+    const data = JSON.parse(fs.readFileSync(pendingPath(), 'utf8'));
+    if (!Array.isArray(data?.ids)) return [];
+    return data.ids.filter((entry) => entry && typeof entry.id === 'string' && SESSION_ID.test(entry.id));
+  } catch {
+    return [];
+  }
+}
+
+function writePending(entries) {
+  const file = pendingPath();
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(temp, JSON.stringify({ ids: entries }, null, 2), 'utf8');
+  fs.renameSync(temp, file);
+}
+
+function enqueuePending(id, title) {
+  const entries = readPending().filter((entry) => entry.id !== id);
+  entries.push({ id, title: String(title ?? '').slice(0, 200), at: Date.now() });
+  writePending(entries);
+}
+
+function removePending(ids) {
+  const drop = new Set(ids);
+  writePending(readPending().filter((entry) => !drop.has(entry.id)));
+}
+
 async function collectSessions(ctx, signal) {
   const controller = service(ctx, 'sessionController');
   if (!controller) throw new Error('sessionController 不可用');
@@ -160,6 +198,7 @@ async function collectSessions(ctx, signal) {
   const registry = service(ctx, 'workspaceRegistry');
   const listed = await controller.list({}, signal);
   const archived = new Set(registry?.archivedSessionIds ?? []);
+  const pending = new Set(readPending().map((entry) => entry.id));
   const items = [];
   for (const summary of listed?.items ?? []) {
     const id = summary.sessionId;
@@ -190,6 +229,7 @@ async function collectSessions(ctx, signal) {
       archived: archived.has(id),
       running: Boolean(summary.running),
       agentAvailable: Boolean(summary.agentAvailable),
+      pending: pending.has(id),
       blank: Boolean(summary.blank),
     });
   }
@@ -207,7 +247,13 @@ async function deleteOne(ctx, id) {
   const summary = (listed?.items ?? []).find((item) => item.sessionId === id);
   if (!summary) throw new Error('会话不存在（可能已经被删掉了）');
   if (summary.running) throw new Error('会话正在运行，先停止再删');
-  if (summary.agentAvailable) throw new Error('这个会话还开着（Agent 仍在内存里），先关闭它的窗口再删');
+
+  if (summary.agentAvailable) {
+    if (!registry) throw new Error('workspaceRegistry 不可用');
+    // 归档：把它从默认列表隐藏，停掉后续唤醒。
+    await registry.archiveSession(id, { stopActivity: true });
+  }
+  const live = Boolean(summary.agentAvailable);
 
   const found = await findSessionDir(id);
   if (!found) throw new Error('找不到会话目录');
@@ -232,7 +278,29 @@ async function deleteOne(ctx, id) {
     title: summary.projections?.values?.title ?? '',
     deletedAt: Date.now(),
     sizeBytes,
+    archived: live,
   };
+
+  if (live) {
+    // 日志文件被 Agent 的写句柄打开着：rename 会 EPERM，但 unlink 允许。
+    // 先复制一份进回收站，再删原目录；Agent 之后写的是已解除链接的旧文件。
+    try {
+      await fsp.cp(found.dir, destination, { recursive: true });
+      await fsp.writeFile(`${destination}.json`, JSON.stringify(meta, null, 2), 'utf8');
+      await fsp.rm(found.dir, { recursive: true, force: true });
+      log(`deleted live ${id} -> ${destination} (${sizeBytes} bytes)`);
+      return { id, ok: true, sizeBytes, trashPath: destination, live: true };
+    } catch (error) {
+      log(`live delete failed for ${id}: ${error?.message ?? error}`);
+      enqueuePending(id, meta.title);
+      return {
+        id,
+        ok: true,
+        deferred: true,
+        message: '文件暂时被占用：已从列表隐藏，重启 DSH 后会自动删除。',
+      };
+    }
+  }
 
   try {
     await fsp.rename(found.dir, destination);
@@ -339,6 +407,13 @@ async function restoreOne(ctx, id) {
   await fsp.rm(metaPath, { force: true }).catch(() => {});
 
   const registry = service(ctx, 'workspaceRegistry');
+  if (registry) {
+    try {
+      await registry.unarchiveSession(id);
+    } catch (error) {
+      log(`restore unarchive failed for ${id}: ${error?.message ?? error}`);
+    }
+  }
   if (registry && meta.workspaceId) {
     try {
       const workspace = registry.get(meta.workspaceId);
@@ -412,6 +487,63 @@ function runBatch(handler) {
   };
 }
 
+function waitForService(ctx, name, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const tick = () => {
+      const found = service(ctx, name);
+      if (found) return resolve(found);
+      if (Date.now() - started > timeoutMs) return resolve(undefined);
+      setTimeout(tick, 500);
+    };
+    tick();
+  });
+}
+
+/**
+ * 宿主启动时处理「删除失败先记下」的会话。
+ * 此时 Agent 还没被拉起，日志文件不再被占用，可以正常移动。
+ */
+export async function processPending(ctx) {
+  const entries = readPending();
+  if (entries.length === 0) return { processed: [], skipped: [] };
+  const registry = await waitForService(ctx, 'workspaceRegistry');
+  const controller = await waitForService(ctx, 'sessionController');
+  if (!registry || !controller) return { processed: [], skipped: entries.map((entry) => entry.id) };
+  const agents = service(ctx, 'agents');
+  const processed = [];
+  const skipped = [];
+  for (const entry of entries) {
+    const id = entry.id;
+    try {
+      // 用户可能在重启前手动取消归档：那就尊重复原，不删了
+      if (!registry.archivedSessionIds.includes(id)) {
+        processed.push(id);
+        continue;
+      }
+      if (agents?.get?.(id)) {
+        skipped.push(id);
+        continue;
+      }
+      const listed = await controller.list({}, new AbortController().signal);
+      if (!(listed?.items ?? []).some((item) => item.sessionId === id)) {
+        processed.push(id);
+        continue;
+      }
+      await deleteOne(ctx, id);
+      processed.push(id);
+    } catch (error) {
+      log(`pending ${id} failed: ${error?.message ?? error}`);
+      skipped.push(id);
+    }
+  }
+  if (processed.length > 0) {
+    removePending(processed);
+    log(`pending processed: ${processed.join(', ')}`);
+  }
+  return { processed, skipped };
+}
+
 export function apply(ctx) {
   const routes = [
     ['/api/session-manager/list', handleList(ctx)],
@@ -445,4 +577,9 @@ export function apply(ctx) {
     log(`routes registered: ${routes.map(([routePath]) => routePath).join(' ')}`);
     return () => disposers.forEach((dispose) => dispose());
   }, 'session-manager: routes');
+
+  // 上次删除时文件被占用而排队的会话：等宿主起来、Agent 释放后再删
+  setTimeout(() => {
+    processPending(ctx).catch((error) => log(`processPending failed: ${error?.message ?? error}`));
+  }, 3000).unref?.();
 }

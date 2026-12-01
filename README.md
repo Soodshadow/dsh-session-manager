@@ -10,7 +10,8 @@
 - **Sidebar panel** — the「会话」icon at the bottom of the left sidebar lists every session with title, size, time, workspace and path; filter, multi-select, delete.
 - **Recoverable trash** — deletion moves the session directory into `~/.dsh/session-manager-trash/`; restore it, or purge for good.
 - **Consistent cleanup** — the plugin also removes the session from the workspace accounting and the archive set; the session search index reconciles itself.
-- **Safe by default** — running sessions and sessions whose Agent is still alive are refused; IDs are validated and the directory must sit directly under the sessions root.
+- **Safe by default** — a session that is running a turn is refused; IDs are validated and the directory must sit directly under the sessions root.
+- **Open sessions work too** — an Agent-held session is archived, copied to the trash and unlinked, so it does not need to be closed first.
 
 ## Install
 
@@ -40,18 +41,21 @@ No build step and no dependencies — it is plain ESM (`index.js` + `client.js`)
 
 Refused cases:
 
-- the session is running a turn;
-- an Agent for it is still alive (you opened or prompted it in this DSH run). Restart DSH or close that session first.
+- the session is running a turn (stop it first).
+
+Sessions that are still open (their Agent is alive in this DSH run) are handled too: the plugin archives them to hide them from the list, copies the log into the trash, then deletes the original files. Windows refuses to *rename* a directory whose log file is open, but allows unlinking the file itself — so deletion works without closing the session or restarting. If the files really are locked, the id is queued and removed at the next host start.
 
 ## How deletion works
 
 DSH has no delete API. For one session the plugin:
 
 1. validates the id and locates `~/.dsh/sessions/<project>/<sessionId>/` (never follows symlinks);
-2. checks the session is neither running nor Agent-held;
+2. refuses only while a turn is running;
 3. moves the directory to `~/.dsh/session-manager-trash/<sessionId>/`, with a `<sessionId>.json` metadata sidecar;
 4. detaches it from the workspace's `sessionIds` and removes it from `archivedSessionIds`;
 5. rolls the move back if step 4 fails, so the workspace never points at a missing session.
+
+For an Agent-held session, step 3 cannot use `rename` (EPERM on Windows), so the plugin archives the session first, then copies the directory to the trash and unlinks the original files. A copy that fails is queued in `pending-delete.json` and retried at the next host start, before any Agent exists.
 
 The SQLite session-search index notices the file is gone and drops its rows on the next scan. Purging is a real recursive delete.
 
@@ -61,6 +65,7 @@ The SQLite session-search index notices the file is gone and drops its rows on t
 |---|---|
 | Sessions | `~/.dsh/sessions/` (honours `$DSH_HOME`) |
 | Trash | `~/.dsh/session-manager-trash/` |
+| Pending deletes | `~/.dsh/session-manager/pending-delete.json` |
 | Plugin log | `~/.dsh/session-manager/host.log` |
 
 The trash lives **outside** `sessions/` on purpose — otherwise the persistence layer would scan it as a project directory.

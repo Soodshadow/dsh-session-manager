@@ -225,6 +225,7 @@ window.__ModuleLoader__.load({
             item.running ? h('span', { style: { ...styles.badge, color: color.warn, borderColor: 'rgba(184,134,47,.5)' } }, '运行中') : null,
             item.blank ? h('span', { style: styles.badge }, '空会话') : null,
             item.agentAvailable && !item.running ? h('span', { style: styles.badge }, '打开中') : null,
+            item.pending ? h('span', { style: { ...styles.badge, color: color.warn, borderColor: 'rgba(184,134,47,.5)' } }, '待删除') : null,
           ),
           h('div', { style: styles.meta }, meta.map((text, index) => h('span', { key: index }, text))),
         ),
@@ -282,12 +283,14 @@ window.__ModuleLoader__.load({
       const [selected, setSelected] = React.useState(() => new Set());
       const [query, setQuery] = React.useState('');
       const [error, setError] = React.useState('');
+      const [notice, setNotice] = React.useState('');
       const [busy, setBusy] = React.useState('');
       const [armed, setArmed] = React.useState('');
       const [pending, setPending] = React.useState([]);
 
       async function reload() {
         setError('');
+        setNotice('');
         const [listResult, trashResult] = await Promise.all([
           jsonFetch('/api/session-manager/list'),
           jsonFetch('/api/session-manager/trash'),
@@ -373,8 +376,12 @@ window.__ModuleLoader__.load({
             body: JSON.stringify(action === 'purge-all' ? {} : { ids: ids.slice(0, BATCH_MAX) }),
           });
           const failures = (result.results ?? []).filter((item) => !item.ok);
+          const deferred = (result.results ?? []).filter((item) => item.deferred);
           if (failures.length > 0) {
             setError(failures.map((item) => `${item.id}：${item.error}`).join('\n'));
+          }
+          if (deferred.length > 0) {
+            setNotice(deferred.map((item) => item.message).filter(Boolean).join('\n'));
           }
           setSelected(new Set());
           setArmed('');
@@ -423,6 +430,16 @@ window.__ModuleLoader__.load({
           }, `回收站${trash && trash.length > 0 ? `（${trash.length}）` : ''}`),
         ),
         error ? h('div', { style: styles.error }, error) : null,
+        notice
+          ? h('div', {
+            style: {
+              color: '#b8862f',
+              fontSize: '12.5px',
+              margin: '0 0 10px',
+              whiteSpace: 'pre-wrap',
+            },
+          }, notice)
+          : null,
         tab === 'sessions'
           ? h(
             React.Fragment,
@@ -546,9 +563,12 @@ window.__ModuleLoader__.load({
           });
           const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }));
           const failure = Array.isArray(data?.results) ? data.results.find((item) => !item.ok) : undefined;
+          const result = Array.isArray(data?.results) ? data.results[0] : undefined;
           if (!data?.ok) {
             const reason = failure?.error ?? data?.error ?? '删除失败';
             if (typeof window.alert === 'function') window.alert(reason);
+          } else if (result?.deferred && typeof window.alert === 'function') {
+            window.alert(result.message);
           }
         } catch (cause) {
           if (typeof window.alert === 'function') window.alert(String(cause?.message ?? cause));

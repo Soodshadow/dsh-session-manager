@@ -22,6 +22,8 @@ const state = {
   archived: [sessionId],
   detached: [],
   attached: [],
+  liveId: '',
+  liveAgent: true,
 };
 
 const workspace = {
@@ -34,17 +36,27 @@ const workspace = {
 
 const controller = {
   async list() {
-    return {
-      items: [{
-        sessionId,
+    const items = [{
+      sessionId,
+      updatedAt: Date.now(),
+      running: state.running,
+      agentAvailable: state.agentAvailable,
+      blank: false,
+      cwd: 'C:\\proj',
+      projections: { values: { title: '测试会话' } },
+    }];
+    if (state.liveId) {
+      items.push({
+        sessionId: state.liveId,
         updatedAt: Date.now(),
-        running: state.running,
-        agentAvailable: state.agentAvailable,
+        running: false,
+        agentAvailable: state.liveAgent !== false,
         blank: false,
         cwd: 'C:\\proj',
-        projections: { values: { title: '测试会话' } },
-      }],
-    };
+        projections: { values: { title: '开着的会话' } },
+      });
+    }
+    return { items };
   },
 };
 
@@ -58,6 +70,7 @@ const registry = {
   get archivedSessionIds() { return state.archived; },
   list() { return [workspace]; },
   get(id) { return id === workspace.id ? workspace : undefined; },
+  async archiveSession(id) { if (!state.archived.includes(id)) state.archived.push(id); },
   async unarchiveSession(id) { state.archived = state.archived.filter((x) => x !== id); },
 };
 
@@ -69,6 +82,7 @@ const ctx = {
     if (name === 'sessionController') return controller;
     if (name === 'sessionPersistence') return persistence;
     if (name === 'workspaceRegistry') return registry;
+    if (name === 'agents') return { get: () => undefined };
     return undefined;
   },
 };
@@ -128,15 +142,7 @@ assert.match(result.json.results[0].error, /正在运行/);
 assert.ok(fs.existsSync(sessionDir));
 state.running = false;
 
-// 3. 打开中拒绝
-state.agentAvailable = true;
-result = await call('/api/session-manager/delete', { ids: [sessionId] });
-assert.equal(result.json.ok, false);
-assert.match(result.json.results[0].error, /开着/);
-assert.ok(fs.existsSync(sessionDir));
-state.agentAvailable = false;
-
-// 4. 非法 id
+// 3. 非法 id
 result = await call('/api/session-manager/delete', { ids: ['../evil'] });
 assert.match(result.json.results[0].error, /非法/);
 
@@ -172,6 +178,40 @@ assert.ok(!fs.existsSync(path.join(root, 'session-manager-trash', `${sessionId}.
 result = await call('/api/session-manager/delete', { ids: [sessionId] });
 assert.equal(result.json.ok, false);
 assert.match(result.json.results[0].error, /找不到会话目录|不存在/);
+
+// 10. 还开着的会话：归档 + 复制进回收站 + 删掉原目录（不等待 Agent 释放）
+state.liveId = 'session-live-1';
+const liveDir = path.join(projectDir, state.liveId);
+fs.mkdirSync(liveDir, { recursive: true });
+fs.writeFileSync(path.join(liveDir, 'session.v4.jsonl'), 'y'.repeat(100));
+result = await call('/api/session-manager/delete', { ids: [state.liveId] });
+assert.equal(result.json.ok, true, JSON.stringify(result.json));
+const liveResult = result.json.results[0];
+assert.equal(liveResult.live, true);
+assert.ok(!fs.existsSync(liveDir), 'live session dir should be removed');
+assert.ok(fs.existsSync(path.join(root, 'session-manager-trash', state.liveId)), 'live session copied to trash');
+assert.ok(state.archived.includes(state.liveId), 'live session archived to hide it');
+assert.ok(!state.detached.includes(state.liveId), 'live session stays in its workspace slot');
+
+// 11. 从回收站恢复还开着的会话：取消归档并重新挂回工作区
+result = await call('/api/session-manager/restore', { ids: [state.liveId] });
+assert.equal(result.json.ok, true, JSON.stringify(result.json));
+assert.ok(fs.existsSync(liveDir));
+assert.ok(!state.archived.includes(state.liveId));
+
+// 12. 删除失败排队：宿主启动时 processPending 会补删
+state.liveAgent = false;
+state.archived.push(state.liveId);
+fs.mkdirSync(path.join(root, 'session-manager'), { recursive: true });
+fs.writeFileSync(
+  path.join(root, 'session-manager', 'pending-delete.json'),
+  JSON.stringify({ ids: [{ id: state.liveId, title: '开着的会话' }] }),
+);
+const pending = await host.processPending(ctx);
+assert.deepEqual(pending.processed, [state.liveId]);
+assert.ok(!fs.existsSync(liveDir));
+const queue = JSON.parse(fs.readFileSync(path.join(root, 'session-manager', 'pending-delete.json'), 'utf8'));
+assert.deepEqual(queue.ids, []);
 
 // ---------- 客户端：假 React + 假模块加载器 ----------
 let loaded;
