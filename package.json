@@ -1,0 +1,50 @@
+{
+  "name": "dsh-session-manager",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Delete DSH sessions into a recoverable trash — right-click menu item, multi-select panel, restore and purge.",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "session",
+    "delete"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Soodshadow/dsh-session-manager.git"
+  },
+  "homepage": "https://github.com/Soodshadow/dsh-session-manager",
+  "bugs": {
+    "url": "https://github.com/Soodshadow/dsh-session-manager/issues"
+  },
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session Manager",
+    "description": "List DSH sessions and delete them into a recoverable trash; refuses running sessions."
+  }
+}

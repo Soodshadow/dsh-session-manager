@@ -1,0 +1,86 @@
+# dsh-session-manager
+
+**Delete DSH sessions — properly.** DSH only archives a session; this plugin adds real deletion: right-click a session → **删除会话**, or manage a batch in the sidebar panel. Deleted sessions go to a recoverable trash first.
+
+> 给 DeepSeek Harness 补上「删除会话」。DSH 本身只能归档，这个插件直接处理会话目录：右键删除 / 多选删除，先进回收站，可恢复。
+
+## Features
+
+- **Right-click a session → 删除会话** — one row at the bottom of the session menu, red, with a confirmation.
+- **Sidebar panel** — the「会话」icon at the bottom of the left sidebar lists every session with title, size, time, workspace and path; filter, multi-select, delete.
+- **Recoverable trash** — deletion moves the session directory into `~/.dsh/session-manager-trash/`; restore it, or purge for good.
+- **Consistent cleanup** — the plugin also removes the session from the workspace accounting and the archive set; the session search index reconciles itself.
+- **Safe by default** — running sessions and sessions whose Agent is still alive are refused; IDs are validated and the directory must sit directly under the sessions root.
+
+## Install
+
+Requirements: **DSH Desktop** (or DSH Web) with client-plugin support.
+
+1. Clone this repository somewhere local:
+
+   ```powershell
+   git clone https://github.com/Soodshadow/dsh-session-manager.git
+   ```
+
+2. In DSH, install the directory as a bundle — either through the plugin manager UI (*Plugins → install local package*) or with the `plugin_manager` tool:
+
+   ```json
+   { "action": "install_bundle", "target": "C:\\path\\to\\dsh-session-manager" }
+   ```
+
+3. Refresh the DSH window once. A「会话」icon appears at the bottom of the left sidebar, and the session context menu gains **删除会话**.
+
+No build step and no dependencies — it is plain ESM (`index.js` + `client.js`).
+
+## Usage
+
+- **Single:** right-click any session → **删除会话** → confirm.
+- **Batch:** open the「会话」panel → tick sessions → **删除选中** → click once more to confirm.
+- **Undo:** in the panel's 回收站 tab → **恢复**; or **彻底删除** / **清空回收站**.
+
+Refused cases:
+
+- the session is running a turn;
+- an Agent for it is still alive (you opened or prompted it in this DSH run). Restart DSH or close that session first.
+
+## How deletion works
+
+DSH has no delete API. For one session the plugin:
+
+1. validates the id and locates `~/.dsh/sessions/<project>/<sessionId>/` (never follows symlinks);
+2. checks the session is neither running nor Agent-held;
+3. moves the directory to `~/.dsh/session-manager-trash/<sessionId>/`, with a `<sessionId>.json` metadata sidecar;
+4. detaches it from the workspace's `sessionIds` and removes it from `archivedSessionIds`;
+5. rolls the move back if step 4 fails, so the workspace never points at a missing session.
+
+The SQLite session-search index notices the file is gone and drops its rows on the next scan. Purging is a real recursive delete.
+
+## Data locations
+
+| What | Path |
+|---|---|
+| Sessions | `~/.dsh/sessions/` (honours `$DSH_HOME`) |
+| Trash | `~/.dsh/session-manager-trash/` |
+| Plugin log | `~/.dsh/session-manager/host.log` |
+
+The trash lives **outside** `sessions/` on purpose — otherwise the persistence layer would scan it as a project directory.
+
+## Notes for plugin authors
+
+The desktop client module graph resolves a package's manifest through `require.resolve('<pkg>/package.json')`. If `exports` omits `"./package.json": "./package.json"`, that fallback throws `ERR_PACKAGE_PATH_NOT_EXPORTED`, the package is silently skipped from the boot graph, and its client half never loads while the host half works fine. This repository exports it.
+
+## Development
+
+```powershell
+npm test        # node test/run.mjs
+```
+
+The suite covers listing, running/agent refusal, invalid ids, delete → trash, restore, purge, and client registration/panel construction, with mocked DSH services.
+
+## Uninstall
+
+Remove the bundle from DSH's plugin manager. The trash directory is not touched — delete it manually if you want the space back.
+
+## License
+
+MIT © Soodshadow
