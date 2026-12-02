@@ -180,9 +180,9 @@ function writePending(entries) {
   fs.renameSync(temp, file);
 }
 
-function enqueuePending(id, title) {
+function enqueuePending(id, title, permanent = false) {
   const entries = readPending().filter((entry) => entry.id !== id);
-  entries.push({ id, title: String(title ?? '').slice(0, 200), at: Date.now() });
+  entries.push({ id, title: String(title ?? '').slice(0, 200), at: Date.now(), permanent });
   writePending(entries);
 }
 
@@ -237,7 +237,8 @@ async function collectSessions(ctx, signal) {
   return { items, root: sessionsRoot(), trashRoot: trashRoot() };
 }
 
-async function deleteOne(ctx, id) {
+async function deleteOne(ctx, id, options = {}) {
+  const permanent = options.permanent === true;
   assertId(id);
   const controller = service(ctx, 'sessionController');
   const registry = service(ctx, 'workspaceRegistry');
@@ -259,6 +260,37 @@ async function deleteOne(ctx, id) {
   if (!found) throw new Error('找不到会话目录');
 
   const workspace = workspaceOf(registry, id);
+  const sizeBytes = await sizeOfDir(found.dir);
+  const title = summary.projections?.values?.title ?? '';
+
+  if (permanent) {
+    // 不进回收站：直接删文件；开着的会话也能删（unlink 不受打开句柄影响）
+    try {
+      await fsp.rm(found.dir, { recursive: true, force: true });
+    } catch (error) {
+      log(`permanent delete failed for ${id}: ${error?.message ?? error}`);
+      enqueuePending(id, title, true);
+      return {
+        id,
+        ok: true,
+        deferred: true,
+        permanent: true,
+        message: '文件暂时被占用：已从列表隐藏，重启 DSH 后会彻底删除。',
+      };
+    }
+    try {
+      if (registry) {
+        if (!live && workspace) await workspace.detachSession(id);
+        await registry.unarchiveSession(id);
+      }
+    } catch (error) {
+      // 数据已经删掉了，记账失败只能记录，不能再回滚
+      log(`cleanup after permanent delete failed for ${id}: ${error?.message ?? error}`);
+    }
+    log(`permanently deleted ${id} (${sizeBytes} bytes)`);
+    return { id, ok: true, sizeBytes, permanent: true };
+  }
+
   const trash = trashRoot();
   await fsp.mkdir(trash, { recursive: true });
   const destination = path.join(trash, id);
@@ -269,13 +301,12 @@ async function deleteOne(ctx, id) {
     if (error?.code !== 'ENOENT') throw error;
   }
 
-  const sizeBytes = await sizeOfDir(found.dir);
   const meta = {
     id,
     projectDir: found.projectDir,
     cwd: summary.cwd ?? '',
     workspaceId: workspace?.id,
-    title: summary.projections?.values?.title ?? '',
+    title,
     deletedAt: Date.now(),
     sizeBytes,
     archived: live,
@@ -530,7 +561,7 @@ export async function processPending(ctx) {
         processed.push(id);
         continue;
       }
-      await deleteOne(ctx, id);
+      await deleteOne(ctx, id, { permanent: entry.permanent === true });
       processed.push(id);
     } catch (error) {
       log(`pending ${id} failed: ${error?.message ?? error}`);
@@ -549,6 +580,7 @@ export function apply(ctx) {
     ['/api/session-manager/list', handleList(ctx)],
     ['/api/session-manager/trash', handleTrash()],
     ['/api/session-manager/delete', runBatch((id) => deleteOne(ctx, id))],
+    ['/api/session-manager/delete-now', runBatch((id) => deleteOne(ctx, id, { permanent: true }))],
     ['/api/session-manager/restore', runBatch((id) => restoreOne(ctx, id))],
     ['/api/session-manager/purge', runBatch((id) => purgeOne(id))],
     ['/api/session-manager/purge-all', async (req, res) => {

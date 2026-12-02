@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-manager",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "Delete DSH sessions into a recoverable trash — right-click menu item, multi-select panel, restore and purge.",

@@ -35,7 +35,8 @@ No build step and no dependencies — it is plain ESM (`index.js` + `client.js`)
 
 ## Usage
 
-- **Single:** right-click any session → **删除会话** → confirm.
+- **Single (recoverable):** right-click any session → **删除会话** → confirm. It moves to the trash.
+- **Single (permanent):** right-click any session → **彻底删除** → confirm. It skips the trash and unlinks the log immediately; the space is freed.
 - **Batch:** open the「会话」panel → tick sessions → **删除选中** → click once more to confirm.
 - **Undo:** in the panel's 回收站 tab → **恢复**; or **彻底删除** / **清空回收站**.
 
@@ -58,6 +59,8 @@ DSH has no delete API. For one session the plugin:
 For an Agent-held session, step 3 cannot use `rename` (EPERM on Windows), so the plugin archives the session first, then copies the directory to the trash and unlinks the original files. A copy that fails is queued in `pending-delete.json` and retried at the next host start, before any Agent exists.
 
 The SQLite session-search index notices the file is gone and drops its rows on the next scan. Purging is a real recursive delete.
+
+**彻底删除 (permanent)** skips the trash: it validates and archives an Agent-held session, then unlinks the directory directly — freeing the space immediately, with no recoverable copy. If the files are locked, it queues the id for the next host start.
 
 ## Data locations
 

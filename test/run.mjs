@@ -118,6 +118,7 @@ const host = await import('../index.js');
 host.apply(ctx);
 assert.deepEqual([...routes.keys()].sort(), [
   '/api/session-manager/delete',
+  '/api/session-manager/delete-now',
   '/api/session-manager/list',
   '/api/session-manager/purge',
   '/api/session-manager/purge-all',
@@ -213,6 +214,19 @@ assert.ok(!fs.existsSync(liveDir));
 const queue = JSON.parse(fs.readFileSync(path.join(root, 'session-manager', 'pending-delete.json'), 'utf8'));
 assert.deepEqual(queue.ids, []);
 
+// 13. 彻底删除：不进回收站，直接删文件
+state.liveId = 'session-perm-1';
+state.liveAgent = false;
+const permDir = path.join(projectDir, state.liveId);
+fs.mkdirSync(permDir, { recursive: true });
+fs.writeFileSync(path.join(permDir, 'session.v4.jsonl'), 'z'.repeat(100));
+result = await call('/api/session-manager/delete-now', { ids: [state.liveId] });
+assert.equal(result.json.ok, true, JSON.stringify(result.json));
+assert.equal(result.json.results[0].permanent, true);
+assert.ok(!fs.existsSync(permDir), 'permanent delete removes the directory');
+assert.ok(!fs.existsSync(path.join(root, 'session-manager-trash', state.liveId)), 'permanent delete leaves no trash copy');
+assert.ok(!state.archived.includes(state.liveId));
+
 // ---------- 客户端：假 React + 假模块加载器 ----------
 let loaded;
 const fakeWindow = { __ModuleLoader__: { load(config) { loaded = config; } } };
@@ -259,15 +273,17 @@ const clientModule = loaded.factory((specifier) => {
 clientModule.apply(clientCtx);
 assert.deepEqual(
   registrations.map((entry) => entry.options.name),
-  ['sidebar.panellist', 'main', 'sidebar.workspaces.session.menu.item'],
+  ['sidebar.panellist', 'main', 'sidebar.workspaces.session.menu.item', 'sidebar.workspaces.session.menu.item'],
 );
 assert.equal(registrations[0].options.id, 'session-manager');
 assert.equal(registrations[0].options.label, '会话');
 assert.equal(registrations[1].options.key, 'session-manager');
 assert.equal(registrations[2].options.id, 'session-manager-delete');
 assert.equal(registrations[2].options.order, 500);
+assert.equal(registrations[3].options.id, 'session-manager-purge');
+assert.equal(registrations[3].options.order, 510);
 
-// 右键菜单里的「删除会话」：没有 primitives 时退回普通按钮，且能构建
+// 右键菜单里的两项：没有 primitives 时退回普通按钮，且能构建
 react.reset([]);
 const menuText = render(registrations[2].component({
   sessionId: 'session-a',
@@ -275,6 +291,14 @@ const menuText = render(registrations[2].component({
   useMenuOpenState: () => [true, () => {}],
 }));
 assert.match(menuText, /删除会话/);
+
+react.reset([]);
+const purgeText = render(registrations[3].component({
+  sessionId: 'session-a',
+  displayTitle: '测试会话',
+  useMenuOpenState: () => [true, () => {}],
+}));
+assert.match(purgeText, /彻底删除/);
 
 const panel = registrations[1].component;
 const item = {

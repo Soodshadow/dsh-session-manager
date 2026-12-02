@@ -538,78 +538,104 @@ window.__ModuleLoader__.load({
       return text || String(id ?? '').slice(0, 18);
     }
 
-    /** 右键菜单里的一项：直接把这条会话移到回收站。 */
-    function DeleteSessionMenuItem({ sessionId, displayTitle, useMenuOpenState }) {
-      const [, setMenuOpen] = useMenuOpenState();
-      const [busy, setBusy] = React.useState(false);
-      const MenuItem = primitives && primitives.MenuItemButton;
-      const TrashIcon = primitives && primitives.IconTrashOutlineRegular;
-      const label = busy ? '删除中…' : '删除会话';
+    /**
+     * 右键菜单里的删除项。
+     * permanent=false：移到回收站（可恢复）；permanent=true：直接删，不走回收站。
+     */
+    function makeDeleteItem(permanent) {
+      return function SessionDeleteMenuItem({ sessionId, displayTitle, useMenuOpenState }) {
+        const [, setMenuOpen] = useMenuOpenState();
+        const [busy, setBusy] = React.useState(false);
+        const MenuItem = primitives && primitives.MenuItemButton;
+        const TrashIcon = primitives && primitives.IconTrashOutlineRegular;
+        const label = busy
+          ? (permanent ? '删除中…' : '移动中…')
+          : (permanent ? '彻底删除' : '删除会话');
 
-      async function run() {
-        if (busy) return;
-        const name = sessionDisplay(displayTitle, sessionId);
-        const confirmed = typeof window.confirm === 'function'
-          ? window.confirm(`把「${name}」移到回收站？\n\n会从会话列表里移除，可在「会话」面板的回收站恢复。`)
-          : true;
-        if (!confirmed) return;
-        setMenuOpen(false);
-        setBusy(true);
-        try {
-          const response = await fetch('/api/session-manager/delete', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ids: [sessionId] }),
-          });
-          const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }));
-          const failure = Array.isArray(data?.results) ? data.results.find((item) => !item.ok) : undefined;
-          const result = Array.isArray(data?.results) ? data.results[0] : undefined;
-          if (!data?.ok) {
-            const reason = failure?.error ?? data?.error ?? '删除失败';
-            if (typeof window.alert === 'function') window.alert(reason);
-          } else if (result?.deferred && typeof window.alert === 'function') {
-            window.alert(result.message);
+        async function run() {
+          if (busy) return;
+          const name = sessionDisplay(displayTitle, sessionId);
+          const question = permanent
+            ? `彻底删除「${name}」？\n\n不走回收站，删了就找不回来。\n工作区里的这条会话记录也会一起清掉。`
+            : `把「${name}」移到回收站？\n\n会从会话列表里移除，可在「会话」面板的回收站恢复。`;
+          const confirmed = typeof window.confirm === 'function' ? window.confirm(question) : true;
+          if (!confirmed) return;
+          setMenuOpen(false);
+          setBusy(true);
+          try {
+            if (permanent) {
+              // 宿主旧版本没有 delete-now 路由：探测一下，别让用户点了没反应
+              const probe = await fetch('/api/session-manager/delete-now', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ ids: [] }),
+              });
+              if (probe.status === 404) {
+                if (typeof window.alert === 'function') window.alert('彻底删除需要重启一次 DSH 才能生效。');
+                return;
+              }
+            }
+            const response = await fetch(
+              permanent ? '/api/session-manager/delete-now' : '/api/session-manager/delete',
+              {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ ids: [sessionId] }),
+              },
+            );
+            const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }));
+            const failure = Array.isArray(data?.results) ? data.results.find((item) => !item.ok) : undefined;
+            const result = Array.isArray(data?.results) ? data.results[0] : undefined;
+            if (!data?.ok) {
+              const reason = failure?.error ?? data?.error ?? '删除失败';
+              if (typeof window.alert === 'function') window.alert(reason);
+            } else if (result?.deferred && typeof window.alert === 'function') {
+              window.alert(result.message);
+            }
+          } catch (cause) {
+            if (typeof window.alert === 'function') window.alert(String(cause?.message ?? cause));
+          } finally {
+            setBusy(false);
           }
-        } catch (cause) {
-          if (typeof window.alert === 'function') window.alert(String(cause?.message ?? cause));
-        } finally {
-          setBusy(false);
         }
-      }
 
-      if (typeof MenuItem !== 'function') {
-        return h('button', {
-          type: 'button',
-          role: 'menuitem',
-          disabled: busy,
-          onClick: run,
-          style: {
-            display: 'block',
-            width: '100%',
-            textAlign: 'left',
-            padding: '7px 12px',
-            border: 'none',
-            background: 'transparent',
-            color: '#d9534f',
-            font: 'inherit',
-            fontSize: '13px',
-            cursor: busy ? 'wait' : 'pointer',
+        if (typeof MenuItem !== 'function') {
+          return h('button', {
+            type: 'button',
+            role: 'menuitem',
+            disabled: busy,
+            onClick: run,
+            style: {
+              display: 'block',
+              width: '100%',
+              textAlign: 'left',
+              padding: '7px 12px',
+              border: 'none',
+              background: 'transparent',
+              color: '#d9534f',
+              font: 'inherit',
+              fontSize: '13px',
+              cursor: busy ? 'wait' : 'pointer',
+            },
+          }, label);
+        }
+
+        return h(
+          MenuItem,
+          {
+            danger: true,
+            separatorBefore: true,
+            disabled: busy,
+            icon: typeof TrashIcon === 'function' ? h(TrashIcon, {}) : undefined,
+            onSelect: run,
           },
-        }, label);
-      }
-
-      return h(
-        MenuItem,
-        {
-          danger: true,
-          separatorBefore: true,
-          disabled: busy,
-          icon: typeof TrashIcon === 'function' ? h(TrashIcon, {}) : undefined,
-          onSelect: run,
-        },
-        label,
-      );
+          label,
+        );
+      };
     }
+
+    const DeleteSessionMenuItem = makeDeleteItem(false);
+    const PurgeSessionMenuItem = makeDeleteItem(true);
 
     function panelIcon(size) {
       const s = typeof size === 'number' ? size : 20;
@@ -632,12 +658,20 @@ window.__ModuleLoader__.load({
       ctx.slots.inject('main', () =>
         ctx.slots.register({ name: 'main', key: PANEL_ID }, Panel),
       );
-      ctx.slots.inject('sidebar.workspaces.session.menu.item', () =>
-        ctx.slots.register(
+      ctx.slots.inject('sidebar.workspaces.session.menu.item', () => {
+        const disposeDelete = ctx.slots.register(
           { name: 'sidebar.workspaces.session.menu.item', id: 'session-manager-delete', order: 500 },
           DeleteSessionMenuItem,
-        ),
-      );
+        );
+        const disposePurge = ctx.slots.register(
+          { name: 'sidebar.workspaces.session.menu.item', id: 'session-manager-purge', order: 510 },
+          PurgeSessionMenuItem,
+        );
+        return () => {
+          disposeDelete?.();
+          disposePurge?.();
+        };
+      });
     }
 
     const inject = ['slots'];
